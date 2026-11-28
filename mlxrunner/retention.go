@@ -4,11 +4,14 @@ import (
 	"context"
 	"log/slog"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/ollama/ollama/discover"
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlxrunner/coldtier"
 )
 
 // Check memory at most once per interval during inference or idle time.
@@ -16,10 +19,41 @@ import (
 // elapsed time never grants permission to free in-flight storage.
 const snapshotCheckInterval = time.Second
 
+// newMemoryMonitor is a test seam for host memory observation failures.
+var newMemoryMonitor = discover.NewMemoryMonitor
+
+// snapshotCap is each cache's share of OLLAMA_KV_RAM_BYTES, which bounds
+// paged-out snapshot memory only (not live caches or weights). Unset is
+// unlimited; enforceEvictionPolicy spills or drops what exceeds it. At least
+// 1, since a zero limit means the default budget.
+func (r *Runner) snapshotCap() int64 {
+	if b := envconfig.KvRamBytes(); b > 0 {
+		return max(1, b/int64(max(1, r.parallel)))
+	}
+	return math.MaxInt64
+}
+
+// drainColdResults reconciles finished cold-tier writes once per tier.
+func (s *batchScheduler) drainColdResults() {
+	var drained []*coldtier.Tier
+	for _, slot := range s.slots {
+		if slot == nil {
+			continue
+		}
+		for _, c := range []*prefixCache{slot.cache, slot.scoreCache} {
+			if c != nil && c.cold != nil && !slices.Contains(drained, c.cold) {
+				drained = append(drained, c.cold)
+				c.cold.DrainResults()
+			}
+		}
+	}
+}
+
 // Keep reclamation local to this runner. Revisit cross-runner pruning after
 // disk paging, with headroom for each model's active KV and workspace;
 // fitting both sets of weights alone need not improve throughput.
 func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) {
+	s.drainColdResults()
 	if !s.hasPrefixCache() || !mlx.MetalIsAvailable() {
 		return
 	}
@@ -49,13 +83,13 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 	var observation discover.MemoryHeadroom
 	var err error
 	if s.memory == nil {
-		s.memory, err = discover.NewMemoryMonitor()
+		s.memory, err = newMemoryMonitor()
 	}
 	if err == nil {
 		observation, err = s.memory.Read()
 	}
 	if err != nil {
-		s.r.snapshotLimitBytes = maxPagedOutBytes / int64(max(1, s.r.parallel))
+		s.r.snapshotLimitBytes = min(maxPagedOutBytes/int64(max(1, s.r.parallel)), s.r.snapshotCap())
 		overLimit := false
 		for _, c := range caches {
 			c.limitBytes = s.r.snapshotLimitBytes
@@ -72,9 +106,9 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 		}
 		return
 	}
-	s.r.snapshotLimitBytes = math.MaxInt64
+	s.r.snapshotLimitBytes = s.r.snapshotCap()
 	for _, c := range caches {
-		c.limitBytes = math.MaxInt64
+		c.limitBytes = s.r.snapshotLimitBytes
 	}
 	// Active rows may need a copy before writing shared buffers. The idle-row
 	// allowance is measured during trimming because eviction can release it.

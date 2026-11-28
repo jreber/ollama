@@ -228,6 +228,37 @@ func (t *Array) Floats() []float32 {
 	return floats
 }
 
+// Bytes evaluates t and returns a copy of its elements' raw storage in
+// row-major order.
+func (t *Array) Bytes() []byte {
+	var out []byte
+	Scoped(func() {
+		u := Contiguous(t, false).View(DTypeUint8)
+		Eval(u)
+		data := mlxCheck(C.mlx_array_data_uint8(u.ctx))
+		out = make([]byte, u.Size())
+		copy(out, unsafe.Slice((*byte)(unsafe.Pointer(data)), len(out)))
+	})
+	return out
+}
+
+// FromBytes builds an array of shape and dtype from raw row-major storage, as
+// returned by Bytes. It panics if len(b) does not match shape and dtype.
+func FromBytes(b []byte, shape []int, dtype DType) *Array {
+	n := dtype.Size()
+	for _, d := range shape {
+		if d <= 0 {
+			n = -1
+			break
+		}
+		n *= d
+	}
+	if n != len(b) || n <= 0 {
+		panic(fmt.Sprintf("mlx: FromBytes: %d bytes for %v %v", len(b), dtype, shape))
+	}
+	return FromValues(b, len(b)).View(dtype).Reshape(shape...)
+}
+
 func (t *Array) Save(name string) error {
 	cName := C.CString(name)
 	defer C.free(unsafe.Pointer(cName))

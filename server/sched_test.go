@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2383,4 +2384,52 @@ func TestSchedulerTracksMultipleLoadedRunners(t *testing.T) {
 
 	expectedFree := uint64(24*format.GigaByte) - uint64(8*format.GigaByte) - uint64(4*format.GigaByte)
 	require.Equal(t, expectedFree, gpus[0].FreeMemory)
+}
+
+// slowStopLlm exits grace after SignalStop; Close waits for that (and is
+// slow if never signalled), like an MLX runner spilling its KV cache.
+type slowStopLlm struct {
+	mockLlm
+	grace    time.Duration
+	signaled time.Time
+}
+
+func (s *slowStopLlm) SignalStop() { s.signaled = time.Now() }
+
+func (s *slowStopLlm) Close() error {
+	if s.signaled.IsZero() {
+		s.signaled = time.Now()
+	}
+	time.Sleep(time.Until(s.signaled.Add(s.grace)))
+	return s.mockLlm.Close()
+}
+
+// unloadAllRunners signals every runner before waiting on any, so N slow
+// runners take one grace period; runners without SignalStop close as before.
+// Six closed serially would take six graces; five leaves room under -race.
+func TestSchedUnloadAllRunnersSignalsFirst(t *testing.T) {
+	ctx, done := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer done()
+	s := InitScheduler(ctx)
+	const grace = 200 * time.Millisecond
+	var slow []*slowStopLlm
+	s.loadedMu.Lock()
+	for i := range 6 {
+		l := &slowStopLlm{mockLlm: mockLlm{vramByGPU: map[ml.DeviceID]uint64{}}, grace: grace}
+		slow = append(slow, l)
+		s.loaded["slow"+strconv.Itoa(i)] = &runnerRef{llama: l, numParallel: 1}
+	}
+	plain := &mockLlm{vramByGPU: map[ml.DeviceID]uint64{}}
+	s.loaded["plain"] = &runnerRef{llama: plain, numParallel: 1}
+	s.loadedMu.Unlock()
+
+	begin := time.Now()
+	s.unloadAllRunners()
+	if took := time.Since(begin); took > 5*grace {
+		t.Fatalf("unloading 6 slow runners took %v, want about one grace (%v)", took, grace)
+	}
+	for _, l := range slow {
+		require.True(t, l.closeCalled.Load())
+	}
+	require.True(t, plain.closeCalled.Load())
 }

@@ -437,3 +437,38 @@ func TestNoCloud(t *testing.T) {
 		})
 	}
 }
+
+func TestEnvDefaults(t *testing.T) {
+	for _, k := range []string{"OLLAMA_KV_DISK_DIR", "OLLAMA_KV_DISK_BYTES", "OLLAMA_KV_RAM_BYTES"} {
+		t.Setenv(k, "")
+	}
+	if got := KvDiskDir(); got != "" {
+		t.Errorf("KvDiskDir() = %q, want disabled", got)
+	}
+	if got := KvDiskBytes(); got != 64<<30 {
+		t.Errorf("KvDiskBytes() = %d, want 64 GiB", got)
+	}
+	if got := KvRamBytes(); got != 0 {
+		t.Errorf("KvRamBytes() = %d, want 0", got)
+	}
+
+	t.Setenv("OLLAMA_KV_DISK_DIR", "/tmp/kv")
+	t.Setenv("OLLAMA_KV_DISK_BYTES", "1024")
+	t.Setenv("OLLAMA_KV_RAM_BYTES", "2048")
+	if KvDiskDir() != "/tmp/kv" || KvDiskBytes() != 1024 || KvRamBytes() != 2048 {
+		t.Errorf("got %q %d %d", KvDiskDir(), KvDiskBytes(), KvRamBytes())
+	}
+	for _, bad := range []string{"-1", "x"} {
+		t.Setenv("OLLAMA_KV_DISK_BYTES", bad)
+		if got := KvDiskBytes(); got != 64<<30 {
+			t.Errorf("KvDiskBytes(%q) = %d, want the default", bad, got)
+		}
+	}
+
+	m := AsMap()
+	for _, k := range []string{"OLLAMA_KV_DISK_DIR", "OLLAMA_KV_DISK_BYTES", "OLLAMA_KV_RAM_BYTES", "OLLAMA_KV_DISK_GBPS", "OLLAMA_KV_PREFILL_MS_PER_TOKEN"} {
+		if _, ok := m[k]; !ok {
+			t.Errorf("AsMap missing %s", k)
+		}
+	}
+}

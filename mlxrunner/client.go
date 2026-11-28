@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/ollama/ollama/api"
@@ -49,6 +50,7 @@ type Client struct {
 	mu                  sync.Mutex
 	cmd                 *exec.Cmd
 	closed              bool
+	stopBy              time.Time // when a signalled runner is killed; zero until signalled
 }
 
 var ErrRuntimeUnavailable = errors.New("MLX runtime is not available")
@@ -143,7 +145,30 @@ type CompletionResponse struct {
 	Error *api.StatusError
 }
 
-// Close terminates the subprocess.
+// SignalStop asks the runner to exit so it can spill its KV state to the
+// SSD cache, without waiting; a later Close waits out the rest of the grace
+// period. Signalling every runner first lets them stop in parallel. It does
+// nothing when the SSD cache is off, where Close kills at once.
+func (c *Client) SignalStop() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.signalStop()
+}
+
+// signalStop sends SIGTERM once, starting the grace period. c.mu is held.
+func (c *Client) signalStop() {
+	if c.cmd == nil || c.cmd.Process == nil || !c.stopBy.IsZero() || envconfig.KvDiskDir() == "" {
+		return
+	}
+	// Windows cannot send SIGTERM; the runner is then killed.
+	if c.cmd.Process.Signal(syscall.SIGTERM) == nil {
+		c.stopBy = time.Now().Add(unloadSpillGrace)
+	}
+}
+
+// Close terminates the subprocess: with the SSD cache on, it signals the
+// runner (unless SignalStop did) and waits until the grace period ends
+// before killing it; otherwise it kills at once.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -151,11 +176,35 @@ func (c *Client) Close() error {
 	c.closed = true
 	if c.cmd != nil && c.cmd.Process != nil {
 		slog.Info("stopping mlx runner subprocess", "pid", c.cmd.Process.Pid)
-		c.cmd.Process.Kill()
-		<-c.done
+		c.signalStop()
+		stopProcess(c.cmd.Process, c.done, c.stopBy)
 		c.cmd = nil
 	}
 	return nil
+}
+
+// unloadSpillGrace bounds how long an unloading runner may take to write its
+// newest KV state to the SSD cache (Runner.Run) before it is killed. It only
+// applies with OLLAMA_KV_DISK_DIR set. Costs: a single unload
+// (runnerRef.unload) waits for it while holding the server scheduler's
+// loadedMu, so other loads and unloads can stall up to this long behind a
+// slow spill; server shutdown signals every runner first (unloadAllRunners),
+// so it waits about one grace period in total.
+var unloadSpillGrace = 30 * time.Second // ponytail: fixed bound; scale with the spill size if large contexts need longer
+
+// stopProcess waits for done until deadline, then kills p. A zero or past
+// deadline kills at once. It returns once done is closed.
+func stopProcess(p *os.Process, done <-chan struct{}, deadline time.Time) {
+	if wait := time.Until(deadline); wait > 0 {
+		select {
+		case <-done:
+			return
+		case <-time.After(wait):
+			slog.Warn("mlx runner did not stop in time; killing it", "pid", p.Pid, "grace", unloadSpillGrace)
+		}
+	}
+	_ = p.Kill()
+	<-done
 }
 
 // requestGrammar returns the structural tag the runner decodes under: the

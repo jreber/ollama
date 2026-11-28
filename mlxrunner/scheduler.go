@@ -11,6 +11,7 @@ import (
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
+	"github.com/ollama/ollama/mlxrunner/coldtier"
 	"github.com/ollama/ollama/mlxrunner/sample"
 )
 
@@ -200,6 +201,8 @@ func (r *Runner) runBatchRequests(ctx context.Context) error {
 	}()
 	defer skipCleanupOnPanic(func() {
 		_ = r.onMLX(context.Background(), func() error {
+			var tiers []*coldtier.Tier
+			deadline := time.Now().Add(unloadSpillDeadline) // one bound for every slot
 			mlx.Scoped(func() {
 				for _, slot := range s.slots {
 					if slot == nil {
@@ -216,6 +219,11 @@ func (r *Runner) runBatchRequests(ctx context.Context) error {
 						s.finishSpeech(slot, context.Canceled)
 					}
 					if slot.cache != nil {
+						// Unloading: keep the newest state on disk.
+						slot.cache.spillOnUnload(deadline)
+						if t := slot.cache.cold; t != nil && !slices.Contains(tiers, t) {
+							tiers = append(tiers, t)
+						}
 						slot.cache.close()
 					}
 					if slot.scoreCache != nil {
@@ -223,6 +231,10 @@ func (r *Runner) runBatchRequests(ctx context.Context) error {
 					}
 				}
 			})
+			// On disk before Run returns and the process may end.
+			for _, t := range tiers {
+				t.Finish()
+			}
 			return nil
 		})
 	})
@@ -407,6 +419,9 @@ func (s *batchScheduler) admitGeneration(request request, best int) {
 		slot.cache = newPrefixCache(slices.Concat(targets, draft))
 		_, slot.cache.alignPrefill = s.r.Model.(snapshotAlignedPrefill)
 		slot.cache.limitBytes = s.r.snapshotLimit()
+		if c := s.r.cache; c != nil {
+			slot.cache.cold, slot.cache.identity, slot.cache.method = c.cold, c.identity, c.method
+		}
 		if s.r.spec != nil {
 			slot.speculation = newSpeculation(s.r, slot.id, s.r.spec.draft, targets, draft)
 			slot.cache.draftLookahead = s.r.cache.draftLookahead
@@ -831,7 +846,7 @@ func (r *Runner) snapshotLimit() int64 {
 	if r.snapshotLimitBytes != 0 {
 		return r.snapshotLimitBytes
 	}
-	return maxPagedOutBytes / int64(max(1, r.parallel))
+	return min(maxPagedOutBytes/int64(max(1, r.parallel)), r.snapshotCap())
 }
 
 func (s *batchScheduler) hasPrefixCache() bool {

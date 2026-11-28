@@ -2,28 +2,41 @@ package mlxrunner
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"math"
 	"net"
 	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sync/errgroup"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxthread"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
+	"github.com/ollama/ollama/mlxrunner/coldtier"
 	"github.com/ollama/ollama/mlxrunner/model"
 	_ "github.com/ollama/ollama/mlxrunner/model/architectures"
 	"github.com/ollama/ollama/mlxrunner/sample"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/version"
 )
 
 // request is a short-lived struct that carries a completion request through
@@ -226,6 +239,17 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		r.cache = newPrefixCache(slices.Concat(caches, draftCaches))
 		r.Sampler = sample.New(r.contextLength)
 		r.spec = newSpeculation(r, pipelineSlot, draftModel, caches, draftCaches)
+		if dir := envconfig.KvDiskDir(); dir != "" {
+			_, align := m.(snapshotAlignedPrefill)
+			layers := append([]manifest.Layer{root.Manifest.Config}, root.Manifest.Layers...)
+			if ident, err := newColdIdentity(layers, r.cache.draftLookahead, layoutKinds(r.cache.caches), align); err != nil {
+				slog.Warn("cold tier unavailable; cannot identify the running code", "error", err)
+			} else {
+				id := ident.sum()
+				r.cache.cold = openColdTier(dir, id, envconfig.KvDiskBytes())
+				r.cache.identity, r.cache.method = id[:], coldMethod(r.spec)
+			}
+		}
 		var capacity int
 		if r.parallel <= 0 && mlx.MetalIsAvailable() {
 			capacity = parallelContextLength(r.contextLength, r.parallelContext)
@@ -240,6 +264,10 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 }
 
 func (r *Runner) Close() {
+	if r.cache != nil && r.cache.cold != nil {
+		// The scheduler spilled and finished the tier as it stopped.
+		r.cache.cold.Close()
+	}
 	r.cache.close()
 	r.cache = nil
 	if r.grammarEngine != nil {
@@ -434,15 +462,225 @@ func loadTensorsFromManifest(root *model.Root, skippedTensors []string) (map[str
 	return allTensors, nil
 }
 
-func (r *Runner) Run(host, port string, mux http.Handler) error {
-	g, ctx := errgroup.WithContext(context.Background())
+// Run serves until the HTTP server fails or ctx ends. With a cold tier,
+// SIGTERM (how the server unloads a runner, see Client.Close) ends it
+// gracefully: the scheduler's teardown spills the caches to the cold tier
+// before Run returns nil, and the caller's Close then frees the weights.
+func (r *Runner) Run(ctx context.Context, host, port string, mux http.Handler) error {
+	// Without a cold tier there is nothing to spill: signals keep their
+	// default handling and end the process.
+	stopCtx, stop := ctx, context.CancelFunc(func() {})
+	if r.cache != nil && r.cache.cold != nil {
+		// Ctrl-C on a foreground server also reaches the runner (same
+		// process group); the server then unloads it with SIGTERM, which
+		// must be the first signal trapped, so SIGINT is ignored.
+		signal.Ignore(os.Interrupt)
+		defer signal.Reset(os.Interrupt)
+		stopCtx, stop = signal.NotifyContext(ctx, syscall.SIGTERM)
+		// Trap only the first SIGTERM; a second one ends the process at once.
+		context.AfterFunc(stopCtx, stop)
+	}
+	defer stop()
+	g, ctx := errgroup.WithContext(stopCtx)
+	srv := &http.Server{Addr: net.JoinHostPort(host, port), Handler: mux}
 
 	g.Go(func() error { return r.runBatchRequests(ctx) })
 
 	g.Go(func() error {
 		slog.Info("Starting HTTP server", "host", host, "port", port)
-		return http.ListenAndServe(net.JoinHostPort(host, port), mux)
+		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	})
+	g.Go(func() error {
+		<-ctx.Done()
+		return srv.Close()
 	})
 
-	return g.Wait()
+	err := g.Wait()
+	if stopCtx.Err() != nil {
+		slog.Info("runner stopped")
+		return nil
+	}
+	return err
+}
+
+// coldIdentity is what a cold entry's bytes depend on besides its tokens and
+// drafting method; its sum names the tier's directory, so a change to any
+// field misses every older entry.
+type coldIdentity struct {
+	// Layers is the model manifest's config and every layer, in manifest
+	// order: weights, config.json (RoPE, windows, head counts), the draft's
+	// config and tensors (draft models ship in the same manifest, see
+	// model.Root.Draft) and also layers that cannot change K/V, such as the
+	// template, which only over-invalidates.
+	Layers       []manifest.Layer
+	KVCacheType  string   // OLLAMA_KV_CACHE_TYPE
+	Lookahead    int      // prefixCache.draftLookahead
+	Kinds        []string // Go type of each cache layer, target then draft
+	MLX          string
+	Ollama       string // "0.0.0" on every source build, hence Executable
+	Executable   string // sha256 of the running binary (executableIdentity)
+	MLXLibrary   string // the loaded MLX library (mlxLibraryIdentity)
+	AlignPrefill bool
+}
+
+// newColdIdentity is the identity of a model load: the given layout plus the
+// environment and the running code. An error (the binary or the MLX library
+// cannot be identified) means no cold tier.
+func newColdIdentity(layers []manifest.Layer, lookahead int, kinds []string, align bool) (coldIdentity, error) {
+	exe, err := executableIdentity()
+	if err != nil {
+		return coldIdentity{}, fmt.Errorf("executable: %w", err)
+	}
+	lib, err := mlxLibraryIdentity()
+	if err != nil {
+		return coldIdentity{}, fmt.Errorf("mlx library: %w", err)
+	}
+	return coldIdentity{
+		Layers:       layers,
+		KVCacheType:  envconfig.KvCacheType(),
+		Lookahead:    lookahead,
+		Kinds:        kinds,
+		MLX:          mlx.Version(),
+		Ollama:       version.Version,
+		Executable:   exe,
+		MLXLibrary:   lib,
+		AlignPrefill: align,
+	}, nil
+}
+
+// executableIdentity and mlxLibraryIdentity name the code that gives cold
+// entries their meaning (attention, RoPE, codecs, prefill alignment), so a
+// rebuild misses every older entry. Variables so tests need no real binaries.
+var (
+	executableIdentity = func() (string, error) {
+		p, err := os.Executable()
+		if err != nil {
+			return "", err
+		}
+		return fileSum(p)
+	}
+	mlxLibraryIdentity = func() (string, error) {
+		p, err := mlx.LoadedLibraryPath()
+		if err != nil {
+			return "", err
+		}
+		return libraryIdentity(p)
+	}
+)
+
+// fileSum is the hex sha256 of path's contents, streamed.
+func fileSum(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// libraryIdentity is the sha256 of the loaded library (libmlxc, about a
+// megabyte) plus name, size and mtime of every file beside it: libmlx and
+// the kernels are too large to hash on every load.
+func libraryIdentity(path string) (string, error) {
+	sum, err := fileSum(path)
+	if err != nil {
+		return "", err
+	}
+	des, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s|%s", path, sum)
+	for _, de := range des { // sorted by name
+		if fi, err := de.Info(); err == nil && fi.Mode().IsRegular() {
+			fmt.Fprintf(&b, "|%s:%d:%d", de.Name(), fi.Size(), fi.ModTime().UnixNano())
+		}
+	}
+	return b.String(), nil
+}
+
+// sum hashes each field prefixed by its length (uint64 LE), as
+// coldtier.EntryKeyFor does; lists are prefixed by their count.
+func (id coldIdentity) sum() [32]byte {
+	h := sha256.New()
+	put := func(b []byte) {
+		h.Write(binary.LittleEndian.AppendUint64(nil, uint64(len(b))))
+		h.Write(b)
+	}
+	list := func(xs []string) {
+		h.Write(binary.LittleEndian.AppendUint64(nil, uint64(len(xs))))
+		for _, x := range xs {
+			put([]byte(x))
+		}
+	}
+	h.Write(binary.LittleEndian.AppendUint64(nil, uint64(len(id.Layers))))
+	for _, l := range id.Layers {
+		put([]byte(l.MediaType))
+		put([]byte(l.Name))
+		put([]byte(l.Digest))
+	}
+	put([]byte(id.KVCacheType))
+	put(binary.LittleEndian.AppendUint64(nil, uint64(id.Lookahead)))
+	list(id.Kinds)
+	put([]byte(id.MLX))
+	put([]byte(id.Ollama))
+	put([]byte(id.Executable))
+	put([]byte(id.MLXLibrary))
+	put([]byte(strconv.FormatBool(id.AlignPrefill)))
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func layoutKinds(caches []cache.Cache) []string {
+	kinds := make([]string, len(caches))
+	for i, c := range caches {
+		kinds[i] = fmt.Sprintf("%T", c)
+	}
+	return kinds
+}
+
+// coldMethod names the drafter in cold entry keys: "Plain", "Mtp" or "DFlash".
+func coldMethod(s *speculation) string {
+	if s == nil {
+		return "Plain"
+	}
+	if _, ok := s.drafter.(*dflashDrafter); ok {
+		return "DFlash"
+	}
+	return "Mtp"
+}
+
+// openColdTier opens the tier at base/<identity hex>, first collecting other
+// identities' dirs down to budget. It returns nil when base is empty or the
+// budget is not positive (logged once), and
+// when opening fails, which is logged once: the model then runs without a
+// cold tier.
+func openColdTier(base string, id [32]byte, budget int64) *coldtier.Tier {
+	if base == "" {
+		return nil
+	}
+	if budget <= 0 { // every spill would be written only to be evicted
+		slog.Warn("cold tier disabled: OLLAMA_KV_DISK_BYTES is 0", "dir", base)
+		return nil
+	}
+	hex := coldtier.EntryKey(id).Hex()
+	tier, err := coldtier.Open(filepath.Join(base, hex), budget)
+	if err != nil {
+		slog.Warn("cold tier unavailable; running without it", "dir", base, "error", err)
+		return nil
+	}
+	if _, err := coldtier.CollectIdentityDirs(base, hex, budget); err != nil {
+		slog.Warn("cold tier collection failed", "dir", base, "error", err)
+	}
+	slog.Info("cold tier", "dir", filepath.Join(base, hex), "budget", budget, "can_spill", tier.CanSpill())
+	return tier
 }

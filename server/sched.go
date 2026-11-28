@@ -1756,6 +1756,13 @@ func (s *Scheduler) unloadAllRunners() {
 		s.activeLoading = nil
 	}
 
+	// Ask every runner that can stop gracefully (an MLX runner spilling its
+	// KV cache) to stop first, so their grace periods run in parallel.
+	for _, runner := range s.loaded {
+		if r, ok := runner.llama.(interface{ SignalStop() }); ok {
+			r.SignalStop()
+		}
+	}
 	for model, runner := range s.loaded {
 		if runner.llama != nil {
 			slog.Debug("shutting down runner", "model", model)

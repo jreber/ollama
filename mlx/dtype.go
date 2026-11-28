@@ -5,6 +5,9 @@ import "C"
 
 type DType int
 
+// Size returns the byte width of one element.
+func (t DType) Size() int { return int(C.mlx_dtype_size(C.mlx_dtype(t))) }
+
 func (t DType) String() string {
 	switch t {
 	case DTypeBool:
